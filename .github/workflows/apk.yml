@@ -8,9 +8,6 @@ on:
         description: Existing release tag (v0.2.0)
         required: true
         type: string
-  push:
-    branches: [main]
-    paths: ['.github/workflows/apk.yml']
 
 permissions:
   contents: write
@@ -22,9 +19,9 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.event.release.tag_name || inputs.tag || 'v0.2.0' }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
