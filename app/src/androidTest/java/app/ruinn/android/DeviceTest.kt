@@ -14,7 +14,7 @@ class DeviceTest {
         val model = androidx.lifecycle.ViewModelProvider(ui.activity)[Model::class.java]
         ui.waitUntil(10000) { model.qr.isNotEmpty() }
         val parts = model.qr.split("|")
-        assertEquals("ruinn/1", parts.first())
+        assertEquals("ruinn/2", parts.first())
         assertEquals(digest(Link(model, "").identity().toByteArray()), parts[2])
         ui.onNodeWithText("Получить").assertIsEnabled()
         ui.onNodeWithText("Отправить").performClick()

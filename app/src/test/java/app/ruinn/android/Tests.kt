@@ -34,7 +34,100 @@ class UiTest {
     fun selection() {
         ui.onNodeWithText("Отправить").performClick()
         ui.onNodeWithText("Далее", substring = true).assertIsNotEnabled()
-        ui.onNodeWithText("Фото").assertExists()
+        ui.onNodeWithText("Фото").assertDoesNotExist()
+        ui.onNodeWithText("Приложения").assertExists()
+        ui.onNodeWithText("Файлы").performClick()
+        ui.onNodeWithText("Выбрать папку").assertExists()
+        ui.onNodeWithText("Выбрать файлы").assertExists()
+    }
+
+    @Test
+    fun searchApps() {
+        Assert.assertTrue(appMatches("Музыка", "com.player", " МУЗ "))
+        Assert.assertTrue(appMatches("Музыка", "com.player", "PLAY"))
+        Assert.assertFalse(appMatches("Музыка", "com.player", "видео"))
+        ui.onNodeWithText("Отправить").performClick()
+        ui.onNodeWithText("Приложения").performClick()
+        ui.onNode(hasSetTextAction()).performTextInput("пример")
+        ui.onNodeWithContentDescription("Сбросить поиск").performClick()
+        ui.onNode(hasSetTextAction())
+            .assert(
+                SemanticsMatcher.expectValue(
+                    androidx.compose.ui.semantics.SemanticsProperties.EditableText,
+                    androidx.compose.ui.text.AnnotatedString(""),
+                )
+            )
+    }
+
+    @Test
+    fun installedAppIcon() {
+        val pm = ui.activity.packageManager
+        val shadow = org.robolectric.Shadows.shadowOf(pm)
+        val id = "org.example.reader"
+        val info =
+            android.content.pm.ApplicationInfo().apply {
+                packageName = id
+                nonLocalizedLabel = "Читалка"
+                sourceDir = ui.activity.applicationInfo.sourceDir
+            }
+        shadow.installPackage(
+            android.content.pm.PackageInfo().apply {
+                packageName = id
+                applicationInfo = info
+            }
+        )
+        shadow.addResolveInfoForIntent(
+            android.content
+                .Intent(android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_LAUNCHER),
+            android.content.pm.ResolveInfo().apply {
+                activityInfo =
+                    android.content.pm.ActivityInfo().apply {
+                        packageName = id
+                        name = "Reader"
+                        applicationInfo = info
+                    }
+            },
+        )
+        shadow.setApplicationIcon(
+            id,
+            android.graphics.drawable.ColorDrawable(android.graphics.Color.BLUE),
+        )
+        model().page = "Приложения"
+        ui.onNode(hasSetTextAction()).performTextInput("readER")
+        ui.waitUntil(5000) {
+            ui.onAllNodesWithContentDescription("Значок Читалка", useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        ui.onNodeWithText("Читалка").assertIsDisplayed()
+        ui.onNode(hasSetTextAction()).performTextReplacement("Нет совпадений")
+        ui.onNodeWithText("Читалка").assertDoesNotExist()
+        ui.onNodeWithText("Приложения не найдены").assertExists()
+    }
+
+    @Test
+    fun reconnectAndProgress() {
+        val m = model()
+        val link = Link(m, "Телефон")
+        link.event("group:2", 300)
+        link.event("progress", 100)
+        Assert.assertEquals(100L, link.done)
+        Assert.assertFalse(link.prepareReconnect())
+        link.event("lost", 0)
+        link.proof = "token"
+        Assert.assertFalse(link.prepareReconnect())
+        link.proof = ""
+        Assert.assertTrue(link.prepareReconnect())
+        Assert.assertEquals(0L, link.total)
+        link.event("group:2", 300)
+        link.event("progress", 300)
+        link.event("group:2", 120)
+        link.event("progress", 70)
+        Assert.assertEquals(420L, link.total)
+        Assert.assertEquals(370L, link.done)
+        link.cancelled = true
+        Assert.assertFalse(link.prepareReconnect())
     }
 
     @Test
@@ -147,7 +240,7 @@ class UiTest {
     fun refreshKeepsOnlyOneDevice() {
         val m = model()
         val first = Peer("first", "Телефон", "address")
-        m.scanned = "ruinn/1|first"
+        m.scanned = "ruinn/2|first"
         m.discovered(first)
         m.discovered(first.copy(name = "Другое имя"))
         Assert.assertEquals(1, m.chosen.size)
@@ -163,7 +256,7 @@ class UiTest {
     fun rendersSelection() {
         capture("home")
         ui.onNodeWithText("Отправить").performClick()
-        ui.onNodeWithText("Фото").assertIsDisplayed()
+        ui.onNodeWithText("Файлы").assertIsDisplayed()
         capture("selection")
     }
 

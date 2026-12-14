@@ -11,4 +11,5 @@ PY
 if [[ $# == 0 ]]; then
   java -Djava.library.path=native/target/release -cp build/host app.ruinn.android.Batch
   java -Djava.library.path=native/target/release -cp build/host app.ruinn.android.Resume
+  java -Djava.library.path=native/target/release -cp build/host app.ruinn.android.Fanout
 fi

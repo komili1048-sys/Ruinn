@@ -4,9 +4,7 @@ package app.ruinn.android
 
 import android.Manifest.permission.*
 import android.content.Intent
-import android.net.Uri
 import android.os.*
-import android.provider.ContactsContract.Contacts
 import androidx.activity.*
 import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts.*
@@ -160,7 +158,6 @@ fun Header(s: String) =
 
 @Composable
 fun Screen(m: Model, access: (() -> Unit) -> Unit) {
-    var text by rememberSaveable { mutableStateOf("") }
     var cancelTarget by remember { mutableStateOf<Link?>(null) }
     var cancelAll by remember { mutableStateOf(false) }
     var origin by rememberSaveable { mutableStateOf("Выбор") }
@@ -188,37 +185,13 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
                 }
             }
         }
-    val contact =
-        rememberLauncherForActivityResult(PickContact()) { uri ->
-            uri?.let {
-                m.work {
-                    m.app.contentResolver
-                        .query(it, arrayOf(Contacts.LOOKUP_KEY), null, null, null)
-                        ?.use { c ->
-                            if (c.moveToFirst())
-                                m.add(
-                                    Uri.withAppendedPath(
-                                        Contacts.CONTENT_VCARD_URI,
-                                        c.getString(0),
-                                    ),
-                                    name = "Контакт.vcf",
-                                )
-                        }
-                }
-            }
-        }
-    val contactsPermission =
-        rememberLauncherForActivityResult(RequestPermission()) { ok ->
-            if (ok) contact.launch(null)
-            else m.status = "Для экспорта vCard нужен доступ к контактам"
-        }
     val scanner =
         rememberLauncherForActivityResult(ScanContract()) { result ->
             result.contents?.let { value ->
                 val data = value.split("|")
                 if (
                     data.size == 5 &&
-                        data[0] == "ruinn/1" &&
+                        data[0] == "ruinn/2" &&
                         (data.last().toLongOrNull() ?: 0) > System.currentTimeMillis()
                 ) {
                     m.scanned = value
@@ -233,7 +206,7 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
         m.page =
             when (m.page) {
                 "Приложения",
-                "Текст и ссылки",
+                "Файлы",
                 "Выбрано" -> "Выбор"
                 "Кому отправить" -> if (m.bench) "Настройки" else origin
                 else -> "Ruinn"
@@ -368,69 +341,39 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
                         }
                         "Выбор" -> {
                             item {
-                                Hint(
-                                    "Добавляйте файлы из разных категорий. Перед отправкой можно проверить список."
-                                )
-                            }
-                            item {
                                 Categories(
                                     listOf(
-                                        Category("Фото", R.drawable.image) {
-                                            files.launch(arrayOf("image/*"))
-                                        },
-                                        Category("Видео", R.drawable.film) {
-                                            files.launch(arrayOf("video/*"))
-                                        },
                                         Category("Приложения", R.drawable.blocks) {
                                             m.page = "Приложения"
                                         },
-                                        Category("Музыка", R.drawable.music) {
-                                            files.launch(arrayOf("audio/*"))
-                                        },
-                                        Category("Документы", R.drawable.file_text) {
-                                            files.launch(arrayOf("application/*", "text/*"))
-                                        },
-                                        Category("Архивы", R.drawable.archive) {
-                                            files.launch(
-                                                arrayOf(
-                                                    "application/zip",
-                                                    "application/x-7z-compressed",
-                                                    "application/vnd.rar",
-                                                    "application/gzip",
-                                                    "application/x-tar",
-                                                )
-                                            )
-                                        },
-                                        Category("Папки", R.drawable.folder) { tree.launch(null) },
-                                        Category("Контакты", R.drawable.contact) {
-                                            contactsPermission.launch(READ_CONTACTS)
-                                        },
-                                        Category("Текст и ссылки", R.drawable.link) {
-                                            m.page = "Текст и ссылки"
-                                        },
-                                        Category("Любые файлы", R.drawable.files) {
-                                            files.launch(arrayOf("*/*"))
-                                        },
+                                        Category("Файлы", R.drawable.files) { m.page = "Файлы" },
                                     )
                                 )
                             }
-                        }
-                        "Текст и ссылки" -> {
                             item {
-                                OutlinedTextField(
-                                    text,
-                                    { text = it },
-                                    label = { Text("Введите текст или ссылку") },
-                                    modifier = Modifier.fillMaxWidth(),
+                                Hint(
+                                    "Можно отправить приложения и файлы вместе. Выбранное сохранится при переходе между разделами."
+                                )
+                            }
+                        }
+                        "Файлы" -> {
+                            item {
+                                Action("Выбрать файлы", R.drawable.files) {
+                                    files.launch(arrayOf("*/*"))
+                                }
+                            }
+                            item {
+                                Action("Выбрать папку", R.drawable.folder) { tree.launch(null) }
+                            }
+                            item {
+                                Hint(
+                                    "Фото и видео отправляются в исходном качестве. Размер одного файла — до 6 ГБ."
                                 )
                             }
                             item {
-                                Action("Добавить", primary = true, enabled = text.isNotEmpty()) {
-                                    val copy = text
-                                    m.work { m.copy("Текст.txt", copy.byteInputStream()) }
-                                    text = ""
-                                    back()
-                                }
+                                Hint(
+                                    "Для отправки текста, ссылки или контакта выберите Ruinn в меню «Поделиться» другого приложения."
+                                )
                             }
                         }
                         "Кому отправить" -> {
@@ -540,10 +483,7 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
                             if (m.links.isEmpty()) item { Hint("Подключение…") }
                             if (m.links.size > 1)
                                 item {
-                                    val accepted =
-                                        m.links.filter {
-                                            !it.cancelled && !it.rejected && it.total > 0
-                                        }
+                                    val accepted = m.links.filter { !it.cancelled && it.total > 0 }
                                     val size = accepted.sumOf { it.total }
                                     if (size > 0)
                                         Header(
@@ -552,6 +492,29 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
                                                 "%"
                                         )
                                     val active = m.links.filter { !it.ended }
+                                    if (active.size > 1) {
+                                        val seconds =
+                                            if (
+                                                active.all {
+                                                    it.rate > 0 &&
+                                                        !it.paused &&
+                                                        it.state == "Передача"
+                                                }
+                                            )
+                                                active
+                                                    .maxOf {
+                                                        kotlin.math
+                                                            .ceil(
+                                                                (it.total - it.done).coerceAtLeast(
+                                                                    0L
+                                                                ) / 1e6 / it.rate
+                                                            )
+                                                            .toLong()
+                                                    }
+                                                    .toString() + " с"
+                                            else "—"
+                                        Hint("Осталось до конца передачи · $seconds")
+                                    }
                                     if (active.isNotEmpty()) {
                                         val resume = active.all { it.paused }
                                         Action(if (resume) "Продолжить всё" else "Пауза для всех") {
@@ -585,7 +548,7 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
                     }
                 }
         }
-        if (m.page in listOf("Выбор", "Выбрано", "Приложения")) {
+        if (m.page in listOf("Выбор", "Выбрано", "Приложения", "Файлы")) {
             if (m.undo.isNotEmpty())
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("Убрано · ${m.undo.size}", Modifier.weight(1f), color = gray)
@@ -610,20 +573,19 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
                     }
                 }
             }
-            if (m.page != "Приложения")
-                Action(
-                    if (m.page == "Выбрано") "Далее · ${selection.size} · $volume" else "Далее",
-                    R.drawable.send,
-                    true,
-                    selection.isNotEmpty() && m.busy == 0 && !m.locked,
-                ) {
-                    access {
-                        origin = m.page
-                        m.bench = false
-                        m.page = "Кому отправить"
-                        m.radio.find()
-                    }
+            Action(
+                if (m.page == "Выбрано") "Далее · ${selection.size} · $volume" else "Далее",
+                R.drawable.send,
+                true,
+                selection.isNotEmpty() && m.busy == 0 && !m.locked,
+            ) {
+                access {
+                    origin = m.page
+                    m.bench = false
+                    m.page = "Кому отправить"
+                    m.radio.find()
                 }
+            }
         }
         if (m.page == "Кому отправить")
             Action(
@@ -779,13 +741,25 @@ fun PreviewImage(entry: Item) {
     val ext = entry.name.substringAfterLast('.', "").lowercase()
     val type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
     if (type != null && !type.startsWith("image/")) return
+    val resolver = androidx.compose.ui.platform.LocalContext.current.contentResolver
     val preview by
-        produceState<ImageBitmap?>(null, entry.file) {
+        produceState<ImageBitmap?>(null, entry) {
             value =
                 withContext(Dispatchers.IO) {
+                    entry.uri?.let { uri ->
+                        return@withContext runCatching {
+                                resolver
+                                    .loadThumbnail(uri, android.util.Size(320, 320), null)
+                                    .asImageBitmap()
+                            }
+                            .getOrNull()
+                    }
                     val options =
                         android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    android.graphics.BitmapFactory.decodeFile(entry.file.path, options)
+                    android.graphics.BitmapFactory.decodeFile(
+                        requireNotNull(entry.file).path,
+                        options,
+                    )
                     if (options.outWidth <= 0 || options.outHeight <= 0) return@withContext null
                     options.inJustDecodeBounds = false
                     while (
@@ -794,7 +768,10 @@ fun PreviewImage(entry: Item) {
                     ) {
                         options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
                     }
-                    android.graphics.BitmapFactory.decodeFile(entry.file.path, options)
+                    android.graphics.BitmapFactory.decodeFile(
+                            requireNotNull(entry.file).path,
+                            options,
+                        )
                         ?.asImageBitmap()
                 }
         }

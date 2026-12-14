@@ -48,6 +48,7 @@ public class Link {
                 }
             }
         }
+        var endpoint="127.0.0.1:"+(large ? 49346 : 49342);
         for (boolean reject : new boolean[]{true,false}) {
             var receiver = new Link(dst,reject);
             var reply = folder.resolve("reply");
@@ -55,10 +56,10 @@ public class Link {
             if (!reject && !large) receiver.reply=src;
             var cert = receiver.identity();
             var server = CompletableFuture.supplyAsync(() ->
-                receiver.run("127.0.0.1:49342\n\n\n1\n"));
+                receiver.run(endpoint+"\n\n\n1\n"));
             Thread.sleep(250);
             var start = System.nanoTime();
-            int sent = sender.run("127.0.0.1:0\n127.0.0.1:49342\n"+cert+"\n1\nПривет.bin\t"+src);
+            int sent = sender.run("127.0.0.1:0\n"+endpoint+"\n"+cert+"\n1\nПривет.bin\t"+src);
             if (sent != 1 || server.get(30, TimeUnit.SECONDS)!=1 || receiver.bad || sender.bad)
                 throw new AssertionError("JNI session failed");
             System.out.println("reject="+reject+" elapsed_ns="+(System.nanoTime()-start));

@@ -57,8 +57,8 @@ class Radio(private val m: Model) : BroadcastReceiver() {
         wifi.setDnsSdResponseListeners(
             ch,
             { instance, _, device ->
-                if (instance.startsWith("Ruinn-")) {
-                    val id = instance.removePrefix("Ruinn-")
+                if (instance.startsWith("Ruinn2-")) {
+                    val id = instance.removePrefix("Ruinn2-")
                     val peer =
                         Peer(id, device.deviceName.ifBlank { "Android" }, device.deviceAddress)
                     if (m.status == "Поиск устройств…") m.status = ""
@@ -73,9 +73,9 @@ class Radio(private val m: Model) : BroadcastReceiver() {
                 listener {
                     val svc =
                         WifiP2pDnsSdServiceInfo.newInstance(
-                            "Ruinn-" + m.qr.split("|")[1],
+                            "Ruinn2-" + m.qr.split("|")[1],
                             "_ruinn._udp",
-                            mapOf("v" to "1"),
+                            mapOf("v" to "2"),
                         )
                     wifi.addLocalService(
                         ch,
@@ -218,9 +218,9 @@ class Radio(private val m: Model) : BroadcastReceiver() {
         val deviceName = clean(m.me).replace("|", "")
         val certificate = if (receiving) Link(m, "").identity() else ""
         fun card(): String {
-            if (!receiving) return (if (m.bench) "B1|" else "S1|") + deviceName
+            if (!receiving) return (if (m.bench) "B2|" else "S2|") + deviceName
             val id = m.qr.split("|")[1]
-            return "R1|$id|$certificate|$deviceName"
+            return "R2|$id|$certificate|$deviceName"
         }
         val seen = mutableSetOf<String>()
         DatagramSocket(49170, address).use { socket ->
@@ -247,18 +247,18 @@ class Radio(private val m: Model) : BroadcastReceiver() {
                     )
                         continue
                     val fields = String(pkt.data, 0, pkt.length).split("|")
-                    if (receiving && fields.size == 2 && fields[0] in listOf("S1", "B1")) {
+                    if (receiving && fields.size == 2 && fields[0] in listOf("S2", "B2")) {
                         tell(pkt.address)
                         launchLink(
                             Link(m, fields[1]).apply {
                                 ticket = m.qr
-                                testing = fields[0] == "B1"
+                                testing = fields[0] == "B2"
                             },
                             "$host:49171\n\n\n1\n",
                         )
                         return@withTimeout
                     }
-                    if (!receiving && fields.size == 4 && fields[0] == "R1") {
+                    if (!receiving && fields.size == 4 && fields[0] == "R2") {
                         val peer = m.chosen.firstOrNull { it.id == fields[1] } ?: continue
                         val scan = m.scanned.split("|")
                         val pinned = scan.getOrNull(1) == peer.id
@@ -292,7 +292,7 @@ class Radio(private val m: Model) : BroadcastReceiver() {
                             } else m.items.toList()
                         val args =
                             "$host:0\n${pkt.address.hostAddress}:49171\n${fields[2]}\n1\n" +
-                                link.batch.joinToString("\n") { it.name + "\t" + it.file.path }
+                                link.batch.joinToString("\n") { it.row() }
                         launchLink(link, args)
                         if (seen.size == m.chosen.size) return@withTimeout
                     }
@@ -320,7 +320,13 @@ class Radio(private val m: Model) : BroadcastReceiver() {
                             if (link.batch.isNotEmpty()) delay(750)
                             link.run(args) == 1
                         } else false
-                    } else link.run(args) == 1
+                    } else {
+                        val passed = link.run(args) == 1
+                        if (!passed && link.prepareReconnect()) {
+                            if (link.batch.isNotEmpty()) delay(1500)
+                            !link.cancelled && link.run(args) == 1
+                        } else passed
+                    }
                 link.state =
                     when {
                         link.cancelled -> "Отменено"
@@ -342,7 +348,10 @@ class Radio(private val m: Model) : BroadcastReceiver() {
                     }
                 }
                 link.sample?.delete()
-                if (link.cancelled || link.testing) link.part?.delete()
+                if (link.cancelled || link.testing || link.reverse?.cancelled == true) {
+                    link.cleanup()
+                    link.reverse?.cleanup()
+                }
                 link.reverse?.let {
                     if (!it.ended) {
                         it.cancelled = true

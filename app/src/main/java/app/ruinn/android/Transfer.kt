@@ -29,12 +29,15 @@ fun clean(s: String) =
 
 data class Item(
     val name: String,
-    val file: File,
-    val size: Long = file.length(),
-    val date: Long = file.lastModified(),
+    val file: File?,
+    val size: Long = requireNotNull(file).length(),
+    val date: Long = requireNotNull(file).lastModified(),
     val packageId: String? = null,
     val displayName: String = name,
-)
+    val uri: Uri? = null,
+) {
+    fun row() = name + "\t" + (file?.path ?: "@$size")
+}
 
 data class Peer(val id: String, val name: String, val mac: String)
 
@@ -93,7 +96,8 @@ class Model(val app: Application) : AndroidViewModel(app) {
         if (old.isNotEmpty())
             io.launch {
                 old.forEach {
-                    if (it.packageId == null && it.file.parentFile == app.cacheDir) it.file.delete()
+                    if (it.packageId == null && it.file?.parentFile == app.cacheDir)
+                        it.file.delete()
                 }
             }
     }
@@ -142,7 +146,7 @@ class Model(val app: Application) : AndroidViewModel(app) {
     fun refresh() {
         qr =
             listOf(
-                    "ruinn/1",
+                    "ruinn/2",
                     UUID.randomUUID().toString().take(12),
                     digest(Link(this, "").identity().toByteArray()),
                     UUID.randomUUID(),
@@ -202,7 +206,31 @@ class Model(val app: Application) : AndroidViewModel(app) {
             status = "$label · Файл больше 6 ГБ"
             return
         }
-        copy(label, requireNotNull(app.contentResolver.openInputStream(uri)))
+        val size =
+            runCatching {
+                    app.contentResolver.openFileDescriptor(uri, "r")?.use {
+                        val length = it.statSize
+                        if (
+                            length > 0 &&
+                                android.system.Os.lseek(
+                                    it.fileDescriptor,
+                                    0,
+                                    android.system.OsConstants.SEEK_SET,
+                                ) == 0L
+                        )
+                            length
+                        else null
+                    }
+                }
+                .getOrNull()
+        if (size != null) {
+            if (!validSize(size)) {
+                status = "$label · Файл больше 6 ГБ"
+                return
+            }
+            if (items.none { it.uri == uri && it.name == label })
+                items.add(Item(label, null, size, doc?.lastModified() ?: 0L, uri = uri))
+        } else copy(label, requireNotNull(app.contentResolver.openInputStream(uri)))
     }
 
     fun tree(doc: DocumentFile, path: String = "") {
@@ -285,8 +313,47 @@ class Link(val m: Model, val peer: String) {
     val samples = mutableStateListOf<Float>()
     var current by mutableStateOf("")
     val completed = mutableStateListOf<String>()
+    private var groupBase = 0L
+    private var qrUsed = false
+    private var lost = false
+
+    fun prepareReconnect(): Boolean {
+        if (
+            !lost ||
+                testing ||
+                cancelled ||
+                rejected ||
+                reverse != null ||
+                proof.isNotEmpty() ||
+                qrUsed ||
+                completed.isNotEmpty() ||
+                state != "Передача"
+        )
+            return false
+        lost = false
+        pending.clear()
+        directories.clear()
+        children.clear()
+        total = 0
+        done = 0
+        index = 0
+        state = "Восстановление связи"
+        return true
+    }
+
+    private var firstSample = true
     private var temperatureTick = -1000L
     private var throttled = false
+
+    private data class Incoming(val name: String, val file: File, val bytes: Long)
+
+    private val pending = ArrayDeque<Incoming>()
+
+    fun cleanup() {
+        pending.forEach { it.file.delete() }
+        part?.delete()
+    }
+
     var part: File? = null
     var selectedFolder: Uri? = null
     var tick = 0L
@@ -324,26 +391,95 @@ class Link(val m: Model, val peer: String) {
         }
     }
 
+    private val directories = mutableMapOf<Pair<Uri, String>, DocumentFile>()
+
     fun destination(): DocumentFile {
         val root = requireNotNull(DocumentFile.fromTreeUri(m.app, requireNotNull(selectedFolder)))
         return current.split('/').dropLast(1).fold(root) { d, n ->
-            requireNotNull(d.findFile(n) ?: d.createDirectory(n)).also { require(it.isDirectory) }
+            directories.getOrPut(d.uri to n) {
+                requireNotNull(d.findFile(n) ?: d.createDirectory(n)).also {
+                    require(it.isDirectory)
+                }
+            }
         }
     }
+
+    // Read child names and IDs in one provider query per directory and page.
+    private val children = mutableMapOf<Uri, MutableMap<String, Uri>>()
+
+    private fun names(dir: DocumentFile): MutableMap<String, Uri> =
+        children.getOrPut(dir.uri) {
+            val uri = dir.uri
+            val table = mutableMapOf<String, Uri>()
+            val query =
+                android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(
+                    uri,
+                    android.provider.DocumentsContract.getDocumentId(uri),
+                )
+            val projection =
+                arrayOf(
+                    android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                )
+            requireNotNull(m.app.contentResolver.query(query, projection, null, null, null)).use {
+                rows ->
+                while (rows.moveToNext()) {
+                    table[rows.getString(0)] =
+                        android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                            uri,
+                            rows.getString(1),
+                        )
+                }
+            }
+            table
+        }
+
+    fun hash(input: InputStream): ByteArray =
+        input.use {
+            val d = MessageDigest.getInstance("SHA-256")
+            val b = ByteArray(262144)
+            while (true) {
+                check(!cancelled)
+                val k = it.read(b)
+                if (k < 0) break
+                d.update(b, 0, k)
+            }
+            d.digest()
+        }
 
     fun publish() {
         val dir = destination()
         val name = current.substringAfterLast('/')
+        val cr = m.app.contentResolver
+        val file = requireNotNull(part)
+        val listing = names(dir)
+        val existing = listing[name]?.let { DocumentFile.fromSingleUri(m.app, it) }
+        if (existing != null && existing.isFile && existing.length() == file.length()) {
+            val same =
+                runCatching {
+                        requireNotNull(cr.openInputStream(existing.uri)).use { original ->
+                            file.inputStream().use { received ->
+                                hash(original).contentEquals(hash(received))
+                            }
+                        }
+                    }
+                    .getOrDefault(false)
+            if (same) {
+                state = "Совпадает с сохранённым файлом"
+                file.delete()
+                completed.add(current)
+                return
+            }
+        }
         var target = name
         var i = 1
-        while (dir.findFile(target) != null) target = "(${i++}) $name"
-        val file = requireNotNull(part)
+        while (target in listing) target = "(${i++}) $name"
         val tmp =
             requireNotNull(
                 dir.createFile("application/octet-stream", UUID.randomUUID().toString() + ".part")
             )
         try {
-            val cr = m.app.contentResolver
+            val copied = MessageDigest.getInstance("SHA-256")
             requireNotNull(cr.openOutputStream(tmp.uri)).use { out ->
                 file.inputStream().use {
                     val buf = ByteArray(262144)
@@ -352,28 +488,16 @@ class Link(val m: Model, val peer: String) {
                         check(!cancelled)
                         val got = it.read(buf)
                         if (got < 0) break
+                        copied.update(buf, 0, got)
                         out.write(buf, 0, got)
                         written += got
                     }
-                    check(written == total)
+                    check(written == pending.first().bytes)
                 }
             }
-            fun hash(input: InputStream): ByteArray =
-                input.use {
-                    val d = MessageDigest.getInstance("SHA-256")
-                    val b = ByteArray(262144)
-                    while (true) {
-                        val k = it.read(b)
-                        if (k < 0) break
-                        d.update(b, 0, k)
-                    }
-                    d.digest()
-                }
-            check(
-                hash(file.inputStream())
-                    .contentEquals(hash(requireNotNull(cr.openInputStream(tmp.uri))))
-            )
+            check(copied.digest().contentEquals(hash(requireNotNull(cr.openInputStream(tmp.uri)))))
             check(tmp.renameTo(target))
+            listing[target] = tmp.uri
             file.delete()
         } catch (e: Exception) {
             tmp.delete()
@@ -393,6 +517,7 @@ class Link(val m: Model, val peer: String) {
     private fun handle(key: String, n: Long): String {
         if (cancelled) return "cancel"
         when {
+            key == "lost" -> lost = true
             key == "check" -> return if (reverse?.cancelled == true) "cancel" else ""
             key == "outbound" -> {
                 if (
@@ -406,7 +531,7 @@ class Link(val m: Model, val peer: String) {
                 other.batch = m.items.toList()
                 reverse = other
                 m.links.add(other)
-                return other.batch.joinToString("\n") { it.name + "\t" + it.file.path }
+                return other.batch.joinToString("\n") { it.row() }
             }
             key.startsWith("reverse:") -> {
                 val other =
@@ -423,6 +548,16 @@ class Link(val m: Model, val peer: String) {
                 }
                 return other.event(command, n)
             }
+            key == "fd" -> {
+                val item = batch[n.toInt()]
+                return requireNotNull(
+                        m.app.contentResolver.openFileDescriptor(requireNotNull(item.uri), "r")
+                    )
+                    .use {
+                        require(it.statSize == item.size)
+                        it.detachFd().toString()
+                    }
+            }
             key == "proof" -> return proof
             key.startsWith("proof:") -> {
                 val value = key.removePrefix("proof:")
@@ -435,6 +570,7 @@ class Link(val m: Model, val peer: String) {
                         state = "Код устарел"
                         return "cancel"
                     }
+                    qrUsed = true
                     m.refresh()
                 }
             }
@@ -451,6 +587,7 @@ class Link(val m: Model, val peer: String) {
             }
             key.startsWith("page:") -> {
                 if (testing) return "cancel"
+                children.clear()
                 val prompt = "$peer · $n байт\n" + key.removePrefix("page:")
                 if (ask(prompt, "Принять") != "yes") {
                     rejected = true
@@ -460,10 +597,13 @@ class Link(val m: Model, val peer: String) {
             }
             key.startsWith("offer:") || key.startsWith("approved:") -> {
                 val individual = key.startsWith("offer:")
+                if (individual) children.clear()
                 current = key.substringAfter(':')
-                total = n
-                done = 0
                 if (testing) {
+                    total = n
+                    done = 0
+                    firstSample = true
+                    rate = 0.0
                     if (
                         current != "Ruinn.bench" ||
                             n != 16777216L ||
@@ -479,9 +619,16 @@ class Link(val m: Model, val peer: String) {
                     last = 0
                     return tmp.path
                 }
-                val tmp = File(m.app.filesDir, digest("$peer/$current/$n".toByteArray()) + ".part")
+                val keyName = "$peer/$current/$n"
+                val same = pending.count { it.name == current && it.bytes == n }
+                val unique = if (same == 0) keyName else "$keyName#$same"
+                val tmp = File(m.app.filesDir, digest(unique.toByteArray()) + ".part")
                 part = tmp
-                if (m.app.filesDir.usableSpace < n - tmp.length()) {
+                if (
+                    m.app.filesDir.usableSpace <
+                        (n - tmp.length()).coerceAtLeast(0) +
+                            pending.sumOf { (it.bytes - it.file.length()).coerceAtLeast(0) }
+                ) {
                     state = "Недостаточно места"
                     m.status = state
                     rejected = true
@@ -497,30 +644,48 @@ class Link(val m: Model, val peer: String) {
                 }
                 if (individual) selectedFolder = requireNotNull(m.folder)
                 if (
-                    destination().findFile(current.substringAfterLast('/')) != null &&
-                        ask("Имя уже занято · $current", "Сохранить оба") != "yes"
+                    (pending.any { it.name == current } ||
+                        current.substringAfterLast('/') in names(destination())) &&
+                        ask(
+                            "Имя уже занято · $current. Одинаковые копии будут объединены.",
+                            "Сравнить и сохранить",
+                        ) != "yes"
                 ) {
                     rejected = true
                     return ""
                 }
+                pending.addLast(Incoming(current, tmp, n))
                 tick = SystemClock.elapsedRealtime()
                 last = 0
                 return tmp.path
             }
-            key == "size" -> {
-                total = n
-                current = batch[index].name
-                done = 0
+            key == "size" || key.startsWith("group:") -> {
+                if (testing && key.startsWith("group:")) return "yes"
+                groupBase = if (testing) 0L else total
+                total = groupBase + n
+                current =
+                    when {
+                        key == "size" -> batch[index].name
+                        key == "group:1" && pending.isNotEmpty() -> pending.first().name
+                        else -> "Файлов в группе · " + key.substringAfter(':')
+                    }
+                done = groupBase
+                firstSample = true
+                rate = 0.0
                 last = 0
                 tick = SystemClock.elapsedRealtime()
                 startTime = tick
             }
             key == "progress" -> {
-                if (tick != 0L && last == 0L && done == 0L && n > 0) last = n
+                if (firstSample || paused) {
+                    firstSample = false
+                    last = n
+                    tick = SystemClock.elapsedRealtime()
+                }
                 while (paused && !cancelled) Thread.sleep(100)
                 if (cancelled) return "cancel"
                 state = "Передача"
-                done = n
+                done = groupBase + n
                 val now = SystemClock.elapsedRealtime()
                 if (now - tick >= 1000) {
                     rate = (n - last).toDouble() / (now - tick) / 1000
@@ -528,7 +693,7 @@ class Link(val m: Model, val peer: String) {
                     tick = now
                     samples.add(rate.toFloat())
                     if (samples.size > 30) samples.removeAt(0)
-                    Active.update(m.app, peer, n, total)
+                    Active.update(m.app, peer, done, total)
                 }
                 if (now - temperatureTick < 1000) return if (throttled) "cool" else "yes"
                 temperatureTick = now
@@ -545,12 +710,23 @@ class Link(val m: Model, val peer: String) {
                 if (testing) {
                     measure()
                     part?.delete()
-                } else publish()
-                done = n
+                } else {
+                    val entry = pending.first()
+                    require(entry.bytes == n)
+                    part = entry.file
+                    current = entry.name
+                    publish()
+                    pending.removeFirst()
+                }
+                done = total
             }
             key == "done" -> {
-                done = n
-                if (testing) measure() else completed.add(batch[index++].name)
+                done = total
+                if (testing) measure()
+                else {
+                    current = batch[index++].name
+                    completed.add(current)
+                }
                 state = "Ждём подтверждения"
             }
             key == "skip" -> {

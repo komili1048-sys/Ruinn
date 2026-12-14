@@ -8,11 +8,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.core.graphics.drawable.toBitmap
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.*
@@ -38,7 +42,7 @@ fun Categories(categories: List<Category>) {
         val columns =
             (maxWidth.value / (132 * LocalDensity.current.fontScale.coerceAtLeast(1f)))
                 .toInt()
-                .coerceIn(1, 4)
+                .coerceIn(1, 2)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             categories.chunked(columns).forEach { row ->
                 Row(
@@ -163,7 +167,8 @@ fun Review(m: Model) {
                             Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            if (entry.packageId == null) key(entry.file) { PreviewImage(entry) }
+                            if (entry.packageId == null) key(entry) { PreviewImage(entry) }
+                            else AppIcon(entry.packageId, group.title)
                             Text(group.title, color = white)
                             Hint(
                                 mb(group.bytes) +
@@ -209,6 +214,28 @@ fun Review(m: Model) {
         )
 }
 
+@Composable
+private fun AppIcon(id: String, label: String) {
+    val pm = androidx.compose.ui.platform.LocalContext.current.packageManager
+    val px = with(LocalDensity.current) { 44.dp.roundToPx() }
+    val bitmap by
+        produceState<ImageBitmap?>(null, id, px) {
+            value =
+                withContext(Dispatchers.IO) {
+                    runCatching { pm.getApplicationIcon(id).toBitmap(px, px).asImageBitmap() }
+                        .getOrNull()
+                }
+        }
+    val icon = bitmap
+    if (icon != null) Image(icon, "Значок $label", Modifier.size(44.dp))
+    else Icon(painterResource(R.drawable.blocks), null, Modifier.size(44.dp), tint = gray)
+}
+
+internal fun appMatches(label: String, id: String, query: String): Boolean {
+    val q = query.trim()
+    return label.contains(q, true) || id.contains(q, true)
+}
+
 private data class Installed(
     val label: String,
     val id: String,
@@ -224,10 +251,18 @@ fun Apps(m: Model, pm: PackageManager) {
         produceState<List<Installed>?>(null) {
             value =
                 withContext(Dispatchers.IO) {
+                    val intent =
+                        android.content
+                            .Intent(android.content.Intent.ACTION_MAIN)
+                            .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                    val visible =
+                        pm.queryIntentActivities(intent, 0).mapTo(HashSet()) {
+                            it.activityInfo.packageName
+                        }
                     pm.getInstalledPackages(0)
                         .mapNotNull { pkg ->
                             val info = pkg.applicationInfo ?: return@mapNotNull null
-                            if (pm.getLaunchIntentForPackage(pkg.packageName) == null)
+                            if (pkg.packageName !in visible || info.sourceDir == null)
                                 return@mapNotNull null
                             Installed(
                                 info.loadLabel(pm).toString(),
@@ -241,52 +276,88 @@ fun Apps(m: Model, pm: PackageManager) {
                 }
         }
     val matches =
-        remember(apps, query) {
-            apps.orEmpty().filter { it.label.contains(query, true) || it.id.contains(query, true) }
-        }
+        remember(apps, query) { apps.orEmpty().filter { appMatches(it.label, it.id, query) } }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         OutlinedTextField(
             query,
             { query = it },
             Modifier.fillMaxWidth(),
             label = { Text("Поиск приложений") },
+            placeholder = { Text("Название или пакет") },
+            leadingIcon = { Icon(painterResource(R.drawable.search), null) },
+            trailingIcon = {
+                if (query.isNotEmpty())
+                    IconButton({ query = "" }) {
+                        Icon(painterResource(R.drawable.x), "Сбросить поиск")
+                    }
+            },
             singleLine = true,
             shape = shape,
         )
         if (apps == null) LinearProgressIndicator(Modifier.fillMaxWidth())
         else if (matches.isEmpty()) Hint("Приложения не найдены")
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val list = rememberLazyListState()
+        LaunchedEffect(query) { list.scrollToItem(0) }
+        LazyColumn(state = list, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(matches, key = { it.id }) { app ->
                 val selected = m.items.any { it.packageId == app.id }
-                Action(
-                    app.label,
-                    if (selected) R.drawable.check else R.drawable.blocks,
-                    enabled = !m.locked && m.busy == 0,
-                ) {
-                    if (selected) m.removeSelection(m.items.filter { it.packageId == app.id })
-                    else {
-                        m.discardUndo()
-                        m.work {
-                            val parts = app.paths.map(::File)
-                            if (
-                                parts.size != app.count ||
-                                    parts.any {
-                                        !it.isFile || !it.canRead() || !validSize(it.length())
-                                    }
-                            )
-                                m.status = "Не удалось прочитать комплект APK"
-                            else
-                                m.items.addAll(
-                                    parts.map {
-                                        Item(
-                                            app.id + "-" + app.version + "/" + it.name,
-                                            it,
-                                            packageId = app.id,
-                                            displayName = app.label,
-                                        )
-                                    }
+                Surface(
+                    checked = selected,
+                    onCheckedChange = {
+                        if (selected) m.removeSelection(m.items.filter { it.packageId == app.id })
+                        else {
+                            m.discardUndo()
+                            m.work {
+                                val parts = app.paths.map(::File)
+                                if (
+                                    parts.size != app.count ||
+                                        parts.any {
+                                            !it.isFile || !it.canRead() || !validSize(it.length())
+                                        }
                                 )
+                                    m.status = "Не удалось прочитать комплект APK"
+                                else
+                                    m.items.addAll(
+                                        parts.map {
+                                            Item(
+                                                app.id + "-" + app.version + "/" + it.name,
+                                                it,
+                                                packageId = app.id,
+                                                displayName = app.label,
+                                            )
+                                        }
+                                    )
+                            }
                         }
+                    },
+                    enabled = !m.locked && m.busy == 0,
+                    shape = shape,
+                    color = card,
+                    border = BorderStroke(1.dp, if (selected) blue else line),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppIcon(app.id, app.label)
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                app.label,
+                                color = white,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                app.id,
+                                color = gray,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Checkbox(selected, null)
                     }
                 }
             }
