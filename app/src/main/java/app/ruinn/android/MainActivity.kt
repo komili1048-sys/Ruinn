@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -40,8 +41,6 @@ val gray = Color(0xff8D9DB5)
 val green = Color(0xff42D6A4)
 val red = Color(0xffFF6174)
 val shape = RoundedCornerShape(18.dp)
-
-fun mb(n: Long) = "%.2f МБ".format(n / 1e6)
 
 class MainActivity : ComponentActivity() {
     private val m by viewModels<Model>()
@@ -137,7 +136,12 @@ fun Action(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             val ink = if (!enabled) gray else if (primary) bg else white
-            if (icon != 0) Icon(painterResource(icon), null, tint = if (primary) bg else blue)
+            if (icon != 0)
+                Icon(
+                    painterResource(icon),
+                    null,
+                    tint = if (!enabled) gray else if (primary) bg else blue,
+                )
             Text(label, color = ink, fontWeight = FontWeight.SemiBold)
         }
     }
@@ -156,9 +160,12 @@ fun Header(s: String) =
 
 @Composable
 fun Screen(m: Model, access: (() -> Unit) -> Unit) {
-    var text by remember { mutableStateOf("") }
-    var search by remember { mutableStateOf("") }
-    var sort by remember { mutableIntStateOf(0) }
+    var text by rememberSaveable { mutableStateOf("") }
+    var cancelTarget by remember { mutableStateOf<Link?>(null) }
+    var cancelAll by remember { mutableStateOf(false) }
+    var origin by rememberSaveable { mutableStateOf("Выбор") }
+    val selection = m.items.toList()
+    val volume = remember(selection) { mb(selection.sumOf { it.size }) }
     val files =
         rememberLauncherForActivityResult(OpenMultipleDocuments()) { list ->
             m.work { list.forEach { m.add(it) } }
@@ -216,6 +223,7 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
                 ) {
                     m.scanned = value
                     m.chosen.clear()
+                    m.peers[data[1]]?.let { m.chosen.add(it) }
                     access { m.radio.find() }
                 } else m.status = "Код устарел"
             }
@@ -226,7 +234,8 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
             when (m.page) {
                 "Приложения",
                 "Текст и ссылки",
-                "Кому отправить" -> "Выбор"
+                "Выбрано" -> "Выбор"
+                "Кому отправить" -> if (m.bench) "Настройки" else origin
                 else -> "Ruinn"
             }
     }
@@ -244,9 +253,12 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(top = 12.dp),
         ) {
-            if (!home) TextButton(onClick = { back() }) { Text("Назад") }
+            if (!home)
+                IconButton(onClick = { back() }) {
+                    Icon(painterResource(R.drawable.arrow_left), "Назад", tint = white)
+                }
             Text(
-                m.page,
+                if (m.page == "Выбор") "Что отправить?" else m.page,
                 fontSize = 26.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
@@ -256,295 +268,373 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
                     Icon(painterResource(R.drawable.settings), "Настройки", tint = gray)
                 }
         }
-        if (m.busy > 0) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (m.busy > 0) {
+            Hint("Подготовка файлов…")
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
         if (m.status.isNotBlank())
             Text(m.status, color = if (m.status.contains("Нет")) red else gray, fontSize = 14.sp)
         Crossfade(m.page, Modifier.weight(1f), animationSpec = tween(210), label = "Экран") { page
             ->
             val pm = m.app.packageManager
-            val apps by
-                produceState<List<android.content.pm.PackageInfo>?>(null) {
-                    if (page == "Приложения")
-                        value =
-                            withContext(Dispatchers.IO) {
-                                pm.getInstalledPackages(0).filter {
-                                    pm.getLaunchIntentForPackage(it.packageName) != null
-                                }
-                            }
-                }
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 16.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                when (page) {
-                    "Ruinn" -> {
-                        item { Hint(m.me + "   ·   Turbo") }
-                        item {
-                            Action("Отправить", R.drawable.send, true) {
-                                m.bench = false
-                                m.page = "Выбор"
-                            }
-                        }
-                        item {
-                            Action("Получить", R.drawable.download) {
-                                access {
-                                    m.page = "Получить"
-                                    m.listening = true
-                                    m.refresh()
-                                    m.radio.start()
-                                }
-                            }
-                        }
-                        if (m.links.isNotEmpty())
-                            item { Action("Передача", R.drawable.radio) { m.page = "Передача" } }
-                        item { Header("Устройства рядом") }
-                        if (m.peers.isEmpty())
-                            item { Hint("На другом телефоне нажмите „Получить“") }
-                        items(m.peers.values.toList()) { p ->
-                            Action(p.name, R.drawable.radio) {
-                                m.chosen.clear()
-                                m.chosen.add(p)
-                                m.bench = false
-                                m.page = "Выбор"
-                            }
-                        }
-                        item {
-                            TextButton(onClick = { access { m.radio.find() } }) {
-                                Text("Обновить поиск")
-                            }
-                        }
-                        item { Header("Последние передачи") }
-                        items(m.history.take(3)) { Hint(it) }
-                        if (m.history.isEmpty()) item { Hint("Здесь появятся переданные файлы") }
-                        item { Action("История") { m.page = "История" } }
-                    }
-                    "История" -> {
-                        if (m.history.isEmpty()) item { Hint("Передач пока нет") }
-                        items(m.history) { Text(it) }
-                    }
-                    "Выбор" -> {
-                        item { Action("Приложения") { m.page = "Приложения" } }
-                        items(
-                            listOf(
-                                "Фото" to "image/*",
-                                "Видео" to "video/*",
-                                "Музыка" to "audio/*",
-                                "Документы" to "application/*",
-                                "Архивы" to "application/zip",
-                                "Любые файлы" to "*/*",
-                            )
-                        ) { (name, type) ->
-                            Action(name) { files.launch(arrayOf(type)) }
-                        }
-                        item { Action("Папки") { tree.launch(null) } }
-                        item { Action("Контакты") { contactsPermission.launch(READ_CONTACTS) } }
-                        item { Action("Текст и ссылки") { m.page = "Текст и ссылки" } }
-                        item { Header("Выбрано") }
-                        item {
-                            OutlinedTextField(search, { search = it }, label = { Text("Поиск") })
-                        }
-                        item {
-                            TextButton(onClick = { sort = (sort + 1) % 3 }) {
-                                Text(listOf("По имени", "По размеру", "По дате")[sort])
-                            }
-                        }
-                        items(
-                            m.items
-                                .filter { it.name.contains(search, true) }
-                                .sortedWith(
-                                    when (sort) {
-                                        1 -> compareBy { it.size }
-                                        2 -> compareBy { it.date }
-                                        else -> compareBy { it.name }
-                                    }
-                                )
-                        ) { entry ->
-                            PreviewImage(entry)
-                            TextButton(
-                                enabled = !m.sending && !m.listening,
-                                onClick = {
-                                    m.items.remove(entry)
-                                    if (entry.file.parentFile == m.app.cacheDir)
-                                        m.io.launch { entry.file.delete() }
-                                },
-                            ) {
-                                Text("×   " + entry.name + " · " + mb(entry.size))
-                            }
-                        }
-                    }
-                    "Приложения" -> {
-                        if (apps == null) item { Hint("Загрузка…") }
-                        items(apps.orEmpty()) { pkg ->
-                            pkg.applicationInfo?.let { info ->
-                                Action(info.loadLabel(pm).toString()) {
-                                    m.work {
-                                        val paths =
-                                            listOf(info.sourceDir) + info.splitSourceDirs.orEmpty()
-                                        val set = paths.map { java.io.File(it) }
-                                        if (
-                                            set.any { !it.canRead() || it.length() > LIMIT } ||
-                                                info.splitSourceDirs.orEmpty().size !=
-                                                    pkg.splitNames.orEmpty().size
+            if (page == "Выбрано") Review(m)
+            else if (page == "Приложения") Apps(m, pm)
+            else
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    when (page) {
+                        "Ruinn" -> {
+                            item {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(painterResource(R.drawable.smartphone), null, tint = gray)
+                                    Text(m.me, Modifier.weight(1f), color = gray)
+                                    Surface(
+                                        color = sub,
+                                        shape = shape,
+                                        border = BorderStroke(1.dp, line),
+                                    ) {
+                                        Text(
+                                            "Turbo",
+                                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            color = blue,
+                                            fontSize = 14.sp,
                                         )
-                                            m.status = "Неполный комплект APK"
-                                        else
-                                            m.items.addAll(
-                                                set.map {
-                                                    Item(
-                                                        pkg.packageName +
-                                                            "-" +
-                                                            pkg.longVersionCode +
-                                                            "/" +
-                                                            it.name,
-                                                        it,
-                                                    )
-                                                }
-                                            )
                                     }
                                 }
                             }
-                        }
-                    }
-                    "Текст и ссылки" -> {
-                        item {
-                            OutlinedTextField(
-                                text,
-                                { text = it },
-                                label = { Text("Введите текст или ссылку") },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        item {
-                            Action("Добавить", primary = true, enabled = text.isNotEmpty()) {
-                                val copy = text
-                                m.work { m.copy("Текст.txt", copy.byteInputStream()) }
-                                text = ""
-                                back()
+                            if (m.locked)
+                                item {
+                                    Action("Вернуться к передаче", R.drawable.radio, true) {
+                                        m.page =
+                                            if (m.listening && m.links.isEmpty()) "Получить"
+                                            else "Передача"
+                                    }
+                                }
+
+                            item {
+                                Action("Отправить", R.drawable.send, true, enabled = !m.locked) {
+                                    m.bench = false
+                                    m.page = "Выбор"
+                                }
                             }
-                        }
-                    }
-                    "Кому отправить" -> {
-                        item {
-                            Action("Сканировать QR-код") {
-                                scanner.launch(
-                                    ScanOptions()
-                                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                        .setPrompt("Наведите камеру на код")
-                                        .setBeepEnabled(false)
-                                )
+                            item {
+                                Action("Получить", R.drawable.download, enabled = !m.locked) {
+                                    access {
+                                        m.page = "Получить"
+                                        m.listening = true
+                                        m.refresh()
+                                        m.radio.start()
+                                    }
+                                }
                             }
+                            if (m.links.isNotEmpty() && !m.locked)
+                                item {
+                                    Action("Передача", R.drawable.radio) { m.page = "Передача" }
+                                }
+                            item { Header("Устройства рядом") }
+                            if (m.peers.isEmpty())
+                                item { Hint("На другом телефоне нажмите „Получить“") }
+                            items(m.peers.values.toList()) { p ->
+                                Action(p.name, R.drawable.radio, enabled = !m.locked) {
+                                    m.chosen.clear()
+                                    m.chosen.add(p)
+                                    m.bench = false
+                                    m.page = "Выбор"
+                                }
+                            }
+                            item {
+                                TextButton(
+                                    enabled = !m.locked,
+                                    onClick = { access { m.radio.find() } },
+                                ) {
+                                    Text("Обновить поиск")
+                                }
+                            }
+                            item { Header("Последние передачи") }
+                            items(m.history.take(3)) { Hint(it) }
+                            if (m.history.isEmpty())
+                                item { Hint("Здесь появятся переданные файлы") }
+                            item { Action("История", R.drawable.history) { m.page = "История" } }
                         }
-                        if (m.bench)
+                        "История" -> {
+                            if (m.history.isEmpty()) item { Hint("Передач пока нет") }
+                            items(m.history) { Text(it) }
+                        }
+                        "Выбор" -> {
                             item {
                                 Hint(
-                                    "На втором телефоне нажмите „Получить“. Два прогона по 16 МиБ с отдельным подтверждением."
+                                    "Добавляйте файлы из разных категорий. Перед отправкой можно проверить список."
                                 )
                             }
-                        item { Hint("Выбрано ${m.chosen.size} из 2") }
-                        items(m.peers.values.toList()) { p ->
-                            Action((if (p in m.chosen) "✓  " else "") + p.name, R.drawable.radio) {
-                                if (!m.chosen.remove(p)) {
-                                    if (m.chosen.size < 2) m.chosen.add(p)
-                                    else m.status = "Можно выбрать только два телефона"
-                                }
-                            }
-                        }
-                        item { Action("Повторить поиск") { access { m.radio.find() } } }
-                    }
-                    "Получить" -> {
-                        item {
-                            Action(m.folder?.lastPathSegment ?: "Выбрать папку сохранения") {
-                                target.launch(null)
-                            }
-                        }
-                        item { Hint("Покажите код отправителю. Приём потребует вашего согласия.") }
-                        item {
-                            val image by
-                                produceState<ImageBitmap?>(null, m.qr) {
-                                    value =
-                                        withContext(Dispatchers.Default) {
-                                            BarcodeEncoder()
-                                                .encodeBitmap(m.qr, BarcodeFormat.QR_CODE, 720, 720)
-                                                .asImageBitmap()
-                                        }
-                                }
-                            image?.let {
-                                Image(it, "Код сопряжения", Modifier.fillMaxWidth().aspectRatio(1f))
-                            }
-                        }
-                        item {
-                            Action("Обновить код") {
-                                m.refresh()
-                                m.radio.find()
-                            }
-                        }
-                    }
-                    "Передача" -> {
-                        if (m.links.isEmpty()) item { Hint("Подключение…") }
-                        if (m.links.size > 1)
                             item {
-                                val accepted =
-                                    m.links.filter { !it.cancelled && !it.rejected && it.total > 0 }
-                                val size = accepted.sumOf { it.total }
-                                if (size > 0)
-                                    Header(
-                                        "Общий прогресс · " +
-                                            (100 * accepted.sumOf { it.done } / size) +
-                                            "%"
+                                Categories(
+                                    listOf(
+                                        Category("Фото", R.drawable.image) {
+                                            files.launch(arrayOf("image/*"))
+                                        },
+                                        Category("Видео", R.drawable.film) {
+                                            files.launch(arrayOf("video/*"))
+                                        },
+                                        Category("Приложения", R.drawable.blocks) {
+                                            m.page = "Приложения"
+                                        },
+                                        Category("Музыка", R.drawable.music) {
+                                            files.launch(arrayOf("audio/*"))
+                                        },
+                                        Category("Документы", R.drawable.file_text) {
+                                            files.launch(arrayOf("application/*", "text/*"))
+                                        },
+                                        Category("Архивы", R.drawable.archive) {
+                                            files.launch(
+                                                arrayOf(
+                                                    "application/zip",
+                                                    "application/x-7z-compressed",
+                                                    "application/vnd.rar",
+                                                    "application/gzip",
+                                                    "application/x-tar",
+                                                )
+                                            )
+                                        },
+                                        Category("Папки", R.drawable.folder) { tree.launch(null) },
+                                        Category("Контакты", R.drawable.contact) {
+                                            contactsPermission.launch(READ_CONTACTS)
+                                        },
+                                        Category("Текст и ссылки", R.drawable.link) {
+                                            m.page = "Текст и ссылки"
+                                        },
+                                        Category("Любые файлы", R.drawable.files) {
+                                            files.launch(arrayOf("*/*"))
+                                        },
                                     )
-                                val active = m.links.filter { !it.ended }
-                                if (active.isNotEmpty()) {
-                                    val resume = active.all { it.paused }
-                                    Action(if (resume) "Продолжить всё" else "Пауза для всех") {
-                                        active.forEach { it.paused = !resume }
+                                )
+                            }
+                        }
+                        "Текст и ссылки" -> {
+                            item {
+                                OutlinedTextField(
+                                    text,
+                                    { text = it },
+                                    label = { Text("Введите текст или ссылку") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            item {
+                                Action("Добавить", primary = true, enabled = text.isNotEmpty()) {
+                                    val copy = text
+                                    m.work { m.copy("Текст.txt", copy.byteInputStream()) }
+                                    text = ""
+                                    back()
+                                }
+                            }
+                        }
+                        "Кому отправить" -> {
+                            item {
+                                Action("Сканировать QR-код", R.drawable.scan_qr_code) {
+                                    scanner.launch(
+                                        ScanOptions()
+                                            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                            .setPrompt("Наведите камеру на код")
+                                            .setBeepEnabled(false)
+                                    )
+                                }
+                            }
+                            if (m.bench)
+                                item {
+                                    Hint(
+                                        "На втором телефоне нажмите „Получить“. Два прогона по 16 МиБ с отдельным подтверждением."
+                                    )
+                                }
+                            if (!m.bench) item { Hint("К отправке · ${selection.size} · $volume") }
+                            item { Header("Выбрано ${m.chosen.size} из 2") }
+                            if (m.peers.isEmpty())
+                                item {
+                                    Hint(
+                                        "На другом телефоне нажмите „Получить“ и оставьте экран с QR-кодом открытым."
+                                    )
+                                }
+                            if (m.chosen.size == 2)
+                                item { Hint("Чтобы выбрать другой телефон, снимите одну отметку.") }
+                            items(m.peers.values.toList()) { p ->
+                                Action(
+                                    (if (p in m.chosen) "✓  " else "") + p.name,
+                                    R.drawable.radio,
+                                ) {
+                                    if (m.chosen.remove(p)) {
+                                        if (m.scanned.split("|").getOrNull(1) == p.id)
+                                            m.scanned = ""
+                                    } else {
+                                        if (m.chosen.size < 2) m.chosen.add(p)
+                                        else m.status = "Можно выбрать только два телефона"
                                     }
                                 }
                             }
-                        items(m.links) { link -> Progress(link) }
-                        if (m.links.isNotEmpty() && m.links.all { it.ended })
-                            item { Action("На главную") { m.page = "Ruinn" } }
-                        else
                             item {
-                                Action("Отменить всё") {
-                                    m.links.forEach { it.cancelled = true }
-                                    m.radio.stop()
-                                    m.page = "Ruinn"
+                                Action("Повторить поиск", R.drawable.refresh_cw) {
+                                    access { m.radio.find() }
                                 }
                             }
-                    }
-                    "Настройки" -> {
-                        item { Header("Папка сохранения") }
-                        item { Hint(m.folder?.lastPathSegment ?: "Выберите папку перед приёмом") }
-                        item { Action("Выбрать папку") { target.launch(null) } }
-                        item { Hint("Режим передачи · Turbo") }
-                        item {
-                            Action("Тест скорости", R.drawable.radio) {
-                                access {
-                                    m.chosen.clear()
-                                    m.bench = true
-                                    m.page = "Кому отправить"
+                        }
+                        "Получить" -> {
+                            item {
+                                Action(m.folder?.lastPathSegment ?: "Выбрать папку сохранения") {
+                                    target.launch(null)
+                                }
+                            }
+                            item {
+                                Hint("Покажите код отправителю. Приём потребует вашего согласия.")
+                            }
+                            item {
+                                val image by
+                                    produceState<ImageBitmap?>(null, m.qr) {
+                                        value =
+                                            withContext(Dispatchers.Default) {
+                                                BarcodeEncoder()
+                                                    .encodeBitmap(
+                                                        m.qr,
+                                                        BarcodeFormat.QR_CODE,
+                                                        720,
+                                                        720,
+                                                    )
+                                                    .asImageBitmap()
+                                            }
+                                    }
+                                image?.let {
+                                    Image(
+                                        it,
+                                        "Код сопряжения",
+                                        Modifier.fillMaxWidth().aspectRatio(1f),
+                                    )
+                                }
+                            }
+                            item {
+                                var remaining by remember(m.qr) { mutableLongStateOf(0) }
+                                LaunchedEffect(m.qr) {
+                                    val end = m.qr.substringAfterLast("|").toLongOrNull() ?: 0
+                                    do {
+                                        remaining =
+                                            ((end - System.currentTimeMillis() + 999) / 1000)
+                                                .coerceIn(0, 120)
+                                        if (remaining > 0) delay(500)
+                                    } while (remaining > 0)
+                                }
+                                Text(
+                                    if (remaining > 0) "Код действует ещё $remaining с"
+                                    else "Код устарел. Обновите его для сканирования.",
+                                    color = if (remaining > 0) gray else red,
+                                )
+                            }
+                            item {
+                                Action("Обновить код", R.drawable.refresh_cw) {
+                                    m.refresh()
                                     m.radio.find()
                                 }
                             }
                         }
+                        "Передача" -> {
+                            if (m.links.isEmpty()) item { Hint("Подключение…") }
+                            if (m.links.size > 1)
+                                item {
+                                    val accepted =
+                                        m.links.filter {
+                                            !it.cancelled && !it.rejected && it.total > 0
+                                        }
+                                    val size = accepted.sumOf { it.total }
+                                    if (size > 0)
+                                        Header(
+                                            "Общий прогресс · " +
+                                                (100 * accepted.sumOf { it.done } / size) +
+                                                "%"
+                                        )
+                                    val active = m.links.filter { !it.ended }
+                                    if (active.isNotEmpty()) {
+                                        val resume = active.all { it.paused }
+                                        Action(if (resume) "Продолжить всё" else "Пауза для всех") {
+                                            active.forEach { it.paused = !resume }
+                                        }
+                                    }
+                                }
+                            items(m.links) { link -> Progress(link) { cancelTarget = link } }
+                            if (m.links.isNotEmpty() && m.links.all { it.ended })
+                                item { Action("На главную") { m.page = "Ruinn" } }
+                            else item { Action("Отменить всё") { cancelAll = true } }
+                        }
+                        "Настройки" -> {
+                            item { Header("Папка сохранения") }
+                            item {
+                                Hint(m.folder?.lastPathSegment ?: "Выберите папку перед приёмом")
+                            }
+                            item { Action("Выбрать папку") { target.launch(null) } }
+                            item { Hint("Режим передачи · Turbo") }
+                            item {
+                                Action("Тест скорости", R.drawable.radio, enabled = !m.locked) {
+                                    access {
+                                        m.chosen.clear()
+                                        m.bench = true
+                                        m.page = "Кому отправить"
+                                        m.radio.find()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+        if (m.page in listOf("Выбор", "Выбрано", "Приложения")) {
+            if (m.undo.isNotEmpty())
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Убрано · ${m.undo.size}", Modifier.weight(1f), color = gray)
+                    TextButton({ m.restore() }, enabled = !m.locked) { Text("Вернуть") }
+                }
+            if (selection.isNotEmpty() && m.page != "Выбрано") {
+                Surface(onClick = { m.page = "Выбрано" }, color = sub, shape = shape) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Выбрано · ${selection.size} · $volume",
+                            Modifier.weight(1f),
+                            color = white,
+                        )
+                        Icon(
+                            painterResource(R.drawable.arrow_right),
+                            "Проверить список",
+                            tint = blue,
+                        )
                     }
                 }
             }
-        }
-        if (m.page == "Выбор")
-            Action(
-                "Далее   ·   ${m.items.size}   ·   " + mb(m.items.sumOf { it.size }),
-                primary = true,
-                enabled = m.items.isNotEmpty() && m.busy == 0,
-            ) {
-                access {
-                    m.page = "Кому отправить"
-                    m.radio.find()
+            if (m.page != "Приложения")
+                Action(
+                    if (m.page == "Выбрано") "Далее · ${selection.size} · $volume" else "Далее",
+                    R.drawable.send,
+                    true,
+                    selection.isNotEmpty() && m.busy == 0 && !m.locked,
+                ) {
+                    access {
+                        origin = m.page
+                        m.bench = false
+                        m.page = "Кому отправить"
+                        m.radio.find()
+                    }
                 }
-            }
+        }
         if (m.page == "Кому отправить")
-            Action("Отправить", primary = true, enabled = m.chosen.isNotEmpty() && !m.sending) {
+            Action(
+                "Отправить",
+                primary = true,
+                enabled =
+                    m.chosen.isNotEmpty() &&
+                        !m.locked &&
+                        (m.bench || selection.isNotEmpty()) &&
+                        m.busy == 0,
+            ) {
                 access {
                     m.page = "Передача"
                     m.radio.start()
@@ -552,76 +642,115 @@ fun Screen(m: Model, access: (() -> Unit) -> Unit) {
             }
         Spacer(Modifier.height(2.dp))
     }
-    m.questions.firstOrNull()?.let { q ->
+    val targetLink = cancelTarget
+    if (cancelAll || targetLink != null) {
+        fun dismiss() {
+            cancelTarget = null
+            cancelAll = false
+        }
         AlertDialog(
-            onDismissRequest = {},
-            title = { Text(if (q.needsFolder) "Входящий файл" else "Подтверждение") },
+            onDismissRequest = { dismiss() },
+            title = {
+                Text(
+                    if (cancelAll) "Отменить все передачи?"
+                    else "Отменить передачу с ${targetLink?.peer}?"
+                )
+            },
             text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(q.text)
-                    if (q.needsFolder) Hint(m.folder?.lastPathSegment ?: "Папка не выбрана")
-                    if (q.needsFolder)
-                        TextButton(onClick = { target.launch(null) }) { Text("Выбрать папку") }
-                }
+                Text(
+                    "Готовые файлы останутся на устройстве. Незавершённая копия у получателя может быть удалена."
+                )
             },
             confirmButton = {
-                Button(
-                    enabled = !q.needsFolder || m.folder != null,
-                    onClick = { q.answer("yes") },
-                ) {
-                    Text(q.action)
+                TextButton({
+                    if (cancelAll) {
+                        m.links.forEach { it.cancelled = true }
+                        m.radio.stop()
+                        m.page = "Ruinn"
+                    } else if (targetLink?.ended == false) targetLink.cancelled = true
+                    dismiss()
+                }) {
+                    Text("Да, отменить", color = red)
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { q.answer("") }) {
-                    Text(if (q.action == "Сохранить оба") "Пропустить" else "Отклонить")
-                }
-            },
+            dismissButton = { TextButton({ dismiss() }) { Text("Оставить") } },
         )
-    }
+    } else
+        m.questions.firstOrNull()?.let { q ->
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text(if (q.needsFolder) "Входящий файл" else "Подтверждение") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Text(q.text)
+                        if (q.needsFolder) Hint(m.folder?.lastPathSegment ?: "Папка не выбрана")
+                        if (q.needsFolder)
+                            TextButton(onClick = { target.launch(null) }) { Text("Выбрать папку") }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !q.needsFolder || m.folder != null,
+                        onClick = { q.answer("yes") },
+                    ) {
+                        Text(q.action)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { q.answer("") }) {
+                        Text(if (q.action == "Сохранить оба") "Пропустить" else "Отклонить")
+                    }
+                },
+            )
+        }
 }
 
 @Composable
-fun Progress(l: Link) {
+fun Progress(l: Link, cancel: () -> Unit) {
     val percent =
         if (l.total > 0) (100 * l.done / l.total).toInt() else if (l.state == "Готово") 100 else 0
     Surface(shape = shape, color = card, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (l.result.isNotEmpty()) Text(l.result, color = green)
+            if (l.state == "Готово")
+                Icon(painterResource(R.drawable.circle_check), null, tint = green)
             Text(l.peer, fontWeight = FontWeight.Bold)
             Text(
-                if (l.paused && !l.ended) "Пауза" else l.state,
+                if (l.cancelled && !l.ended) "Остановка…"
+                else if (l.paused && !l.ended) "Пауза" else l.state,
                 color = if (l.state == "Готово") green else blue,
             )
-            Text(
-                "$percent%",
-                fontSize = 44.sp,
-                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-            )
-            LinearProgressIndicator(
-                progress = { percent / 100f },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Hint(l.current + " · " + mb(l.done) + " / " + mb(l.total))
-            Hint(
-                "%.1f МБ/с".format(l.rate) +
-                    "   ·   " +
-                    if (l.rate > 0 && !l.paused && !l.ended)
-                        "${((l.total-l.done)/1e6/l.rate).toLong()} с"
-                    else "—"
-            )
-            Canvas(Modifier.fillMaxWidth().height(42.dp)) {
-                val peak = l.samples.maxOrNull()?.coerceAtLeast(1f) ?: 1f
-                l.samples.forEachIndexed { i, v ->
-                    drawLine(
-                        blue,
-                        androidx.compose.ui.geometry.Offset(i * size.width / 30, size.height),
-                        androidx.compose.ui.geometry.Offset(
-                            i * size.width / 30,
-                            size.height * (1 - v / peak),
-                        ),
-                        4f,
-                    )
+            if (l.total > 0 || l.state == "Готово") {
+                Text(
+                    "$percent%",
+                    fontSize = 44.sp,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                )
+                LinearProgressIndicator(
+                    progress = { percent / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Hint(l.current + " · " + mb(l.done) + " / " + mb(l.total))
+                Hint(
+                    "%.1f МБ/с".format(l.rate) +
+                        "   ·   " +
+                        if (l.rate > 0 && !l.paused && !l.ended && l.state == "Передача")
+                            "${((l.total-l.done)/1e6/l.rate).toLong()} с"
+                        else "—"
+                )
+                Canvas(Modifier.fillMaxWidth().height(42.dp)) {
+                    val peak = l.samples.maxOrNull()?.coerceAtLeast(1f) ?: 1f
+                    l.samples.forEachIndexed { i, v ->
+                        drawLine(
+                            blue,
+                            androidx.compose.ui.geometry.Offset(i * size.width / 30, size.height),
+                            androidx.compose.ui.geometry.Offset(
+                                i * size.width / 30,
+                                size.height * (1 - v / peak),
+                            ),
+                            4f,
+                        )
+                    }
                 }
             }
             var expanded by remember(l) { mutableStateOf(false) }
@@ -631,19 +760,25 @@ fun Progress(l: Link) {
                 }
                 if (expanded) l.completed.forEach { Hint(it) }
             }
-            if (!l.ended) {
-                Action(if (l.paused) "Продолжить" else "Пауза") { l.paused = !l.paused }
-                TextButton(onClick = { l.cancelled = true }) {
-                    Text("Отменить · " + l.peer, color = red)
-                }
+            if (!l.ended && !l.cancelled) {
+                if (l.state == "Передача")
+                    Action(
+                        if (l.paused) "Продолжить" else "Пауза",
+                        if (l.paused) R.drawable.play else R.drawable.pause,
+                    ) {
+                        l.paused = !l.paused
+                    }
+                TextButton(onClick = cancel) { Text("Отменить · " + l.peer, color = red) }
             }
         }
     }
 }
 
 @Composable
-private fun PreviewImage(entry: Item) {
-    if (entry.file.extension == "apk") return
+fun PreviewImage(entry: Item) {
+    val ext = entry.name.substringAfterLast('.', "").lowercase()
+    val type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+    if (type != null && !type.startsWith("image/")) return
     val preview by
         produceState<ImageBitmap?>(null, entry.file) {
             value =

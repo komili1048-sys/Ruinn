@@ -26,6 +26,7 @@ class LimitsTest {
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
+@org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 class UiTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
@@ -94,5 +95,95 @@ class UiTest {
         ui.onNodeWithText("Общий прогресс · 50%").assertExists()
         ui.onNodeWithText("30%").assertExists()
         Assert.assertEquals(7L, b.done)
+    }
+
+    @Test
+    fun selectionAndUndo() {
+        val m = model()
+        val file = java.io.File.createTempFile("sample", ".txt", m.app.cacheDir)
+        file.writeText("text")
+        m.items.add(Item("План.txt", file))
+        m.page = "Выбор"
+        ui.onNodeWithText("Выбрано · 1 · 4 Б").performClick()
+        ui.onNodeWithContentDescription("Убрать План.txt").performClick()
+        ui.onNodeWithText("Список пуст").assertExists()
+        ui.onNodeWithText("Вернуть").performClick()
+        ui.onNodeWithText("План.txt").assertExists()
+        Assert.assertEquals("text", file.readText())
+        file.delete()
+    }
+
+    @Test
+    fun keepSplitTogether() {
+        val m = model()
+        val parts =
+            listOf("base.apk", "split.apk").map {
+                Item(it, java.io.File(it), 10, 1, "app", "Пример")
+            }
+        m.items.addAll(parts)
+        m.page = "Выбрано"
+        ui.onNodeWithText("20 Б · APK × 2").assertExists()
+        ui.onNodeWithContentDescription("Убрать Пример").performClick()
+        Assert.assertTrue(m.items.isEmpty())
+        ui.onNodeWithText("Вернуть").performClick()
+        Assert.assertEquals(parts, m.items.toList())
+    }
+
+    @Test
+    fun cancelNeedsConfirmation() {
+        val m = model()
+        val link = Link(m, "Планшет")
+        m.links.add(link)
+        m.page = "Передача"
+        ui.onNodeWithText("Отменить · Планшет").performClick()
+        ui.onNodeWithText("Оставить").performClick()
+        Assert.assertFalse(link.cancelled)
+        ui.onNodeWithText("Отменить · Планшет").performClick()
+        ui.onNodeWithText("Да, отменить").performClick()
+        Assert.assertTrue(link.cancelled)
+    }
+
+    @Test
+    fun refreshKeepsOnlyOneDevice() {
+        val m = model()
+        val first = Peer("first", "Телефон", "address")
+        m.scanned = "ruinn/1|first"
+        m.discovered(first)
+        m.discovered(first.copy(name = "Другое имя"))
+        Assert.assertEquals(1, m.chosen.size)
+        Assert.assertEquals("Другое имя", m.chosen.single().name)
+        m.discovered(first.copy(id = "second"))
+        Assert.assertTrue(m.chosen.isEmpty())
+        Assert.assertEquals("", m.scanned)
+        Assert.assertEquals(setOf("second"), m.peers.keys.toSet())
+    }
+
+    @Test
+    @Config(qualifiers = "w390dp-h844dp-xhdpi")
+    fun rendersSelection() {
+        capture("home")
+        ui.onNodeWithText("Отправить").performClick()
+        ui.onNodeWithText("Фото").assertIsDisplayed()
+        capture("selection")
+    }
+
+    private fun capture(name: String) {
+        ui.runOnIdle {
+            val view = ui.activity.window.decorView
+            val bitmap =
+                android.graphics.Bitmap.createBitmap(
+                    view.width,
+                    view.height,
+                    android.graphics.Bitmap.Config.ARGB_8888,
+                )
+            view.draw(android.graphics.Canvas(bitmap))
+            val out = java.io.File("build/reports/screens/$name.png")
+            requireNotNull(out.parentFile).mkdirs()
+            out.outputStream().use {
+                Assert.assertTrue(
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                )
+            }
+        }
     }
 }

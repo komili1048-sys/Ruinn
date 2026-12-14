@@ -6,13 +6,14 @@ import java.util.Random;
 
 public class Resume extends Link {
     boolean disconnect;
+    volatile long interruptedAt;
     long first = -1;
     Resume(Path path) { super(path,false); }
 
     @Override public String event(String key, long value) {
         if (key.equals("progress")) {
             if (first < 0) first=value;
-            if (disconnect && value>=1048576) return "cancel";
+            if (disconnect && value>=1048576) { interruptedAt=System.nanoTime(); return "cancel"; }
         }
         return super.event(key,value);
     }
@@ -38,6 +39,9 @@ public class Resume extends Link {
             int ok=sender.run("127.0.0.1:0\n127.0.0.1:"+port+"\n"+cert+"\n1\nfile\t"+src);
             if(ok!=round || incoming.get(40,TimeUnit.SECONDS)!=round) throw new AssertionError();
             if(round==0) {
+                long delayMs=(System.nanoTime()-receiver.interruptedAt)/1_000_000;
+                System.out.println("Local cancellation took "+delayMs+" ms");
+                if(receiver.interruptedAt==0 || delayMs>5000) throw new AssertionError("Cancellation timed out");
                 prefix=Files.size(dst);
                 if(prefix==0 || prefix>=Files.size(src)) throw new AssertionError();
             } else if(sender.first!=prefix || Files.mismatch(src,dst)!=-1) throw new AssertionError();

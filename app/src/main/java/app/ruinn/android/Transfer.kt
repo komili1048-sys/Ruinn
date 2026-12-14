@@ -32,6 +32,8 @@ data class Item(
     val file: File,
     val size: Long = file.length(),
     val date: Long = file.lastModified(),
+    val packageId: String? = null,
+    val displayName: String = name,
 )
 
 data class Peer(val id: String, val name: String, val mac: String)
@@ -51,6 +53,51 @@ class Model(val app: Application) : AndroidViewModel(app) {
     var page by mutableStateOf("Ruinn")
     var status by mutableStateOf("")
     var busy by mutableIntStateOf(0)
+        private set
+
+    val locked
+        get() = sending || listening || links.any { !it.ended }
+
+    var undo by mutableStateOf<List<Item>>(emptyList())
+        private set
+
+    private var expiry: Job? = null
+    private var restoreAt = 0
+
+    fun removeSelection(group: List<Item>) {
+        if (locked || busy > 0 || group.isEmpty()) return
+        val index = items.indexOf(group.first())
+        if (index < 0) return
+        discardUndo()
+        restoreAt = index
+        undo = group
+        items.removeAll(group.toSet())
+        expiry =
+            io.launch {
+                delay(7000)
+                withContext(Dispatchers.Main) { discardUndo() }
+            }
+    }
+
+    fun restore() {
+        if (locked) return
+        expiry?.cancel()
+        items.addAll(restoreAt.coerceAtMost(items.size), undo)
+        undo = emptyList()
+    }
+
+    fun discardUndo() {
+        expiry?.cancel()
+        val old = undo
+        undo = emptyList()
+        if (old.isNotEmpty())
+            io.launch {
+                old.forEach {
+                    if (it.packageId == null && it.file.parentFile == app.cacheDir) it.file.delete()
+                }
+            }
+    }
+
     val items = mutableStateListOf<Item>()
     val peers = mutableStateMapOf<String, Peer>()
     val chosen = mutableStateListOf<Peer>()
@@ -59,6 +106,24 @@ class Model(val app: Application) : AndroidViewModel(app) {
     val history = mutableStateListOf<String>()
     var qr by mutableStateOf("")
     var scanned by mutableStateOf("")
+
+    fun discovered(peer: Peer) {
+        if (locked || peer.id.isBlank() || peer.mac.isBlank()) return
+        val prior = peers.values.firstOrNull { it.mac == peer.mac && it.id != peer.id }
+        if (prior != null) {
+            peers.remove(prior.id)
+            chosen.removeAll { it.id == prior.id }
+            if (scanned.split("|").getOrNull(1) == prior.id) {
+                scanned = ""
+                status = "Код обновлён. Отсканируйте его снова."
+            }
+        }
+        peers[peer.id] = peer
+        val index = chosen.indexOfFirst { it.id == peer.id }
+        if (index >= 0) chosen[index] = peer
+        else if (scanned.split("|").getOrNull(1) == peer.id && chosen.size < 2) chosen.add(peer)
+    }
+
     var listening by mutableStateOf(false)
     var sending by mutableStateOf(false)
     var bench by mutableStateOf(false)
@@ -86,6 +151,7 @@ class Model(val app: Application) : AndroidViewModel(app) {
                 .joinToString("|")
     }
 
+    @Synchronized
     fun work(block: () -> Unit) {
         busy++
         io.launch {
@@ -96,7 +162,7 @@ class Model(val app: Application) : AndroidViewModel(app) {
                     e.message?.takeIf { it.startsWith("Ruinn ·") }
                         ?: "Нет доступа к файлу или папке"
             } finally {
-                busy--
+                synchronized(this@Model) { busy-- }
             }
         }
     }
@@ -147,6 +213,11 @@ class Model(val app: Application) : AndroidViewModel(app) {
 
     fun share(i: Intent) {
         if (i.action !in listOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) return
+        if (locked) {
+            status = "Дождитесь завершения текущего сеанса"
+            return
+        }
+        bench = false
         page = "Выбор"
         val uris = mutableSetOf<Uri>()
         i.clipData?.let { clip ->

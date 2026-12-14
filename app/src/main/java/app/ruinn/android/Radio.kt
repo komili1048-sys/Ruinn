@@ -61,14 +61,8 @@ class Radio(private val m: Model) : BroadcastReceiver() {
                     val id = instance.removePrefix("Ruinn-")
                     val peer =
                         Peer(id, device.deviceName.ifBlank { "Android" }, device.deviceAddress)
-                    m.peers[id] = peer
-                    m.status = ""
-                    if (
-                        m.scanned.split("|").getOrNull(1) == id &&
-                            m.chosen.size < 2 &&
-                            peer !in m.chosen
-                    )
-                        m.chosen.add(peer)
+                    if (m.status == "Поиск устройств…") m.status = ""
+                    m.discovered(peer)
                 }
             },
             { _, _, _ -> },
@@ -113,6 +107,8 @@ class Radio(private val m: Model) : BroadcastReceiver() {
     fun start() {
         if (wifi == null || ch == null) {
             m.status = "Нет поддержки Wi-Fi Direct"
+            m.listening = false
+            m.page = "Ruinn"
             return
         }
         if (m.links.any { !it.ended }) {
@@ -189,7 +185,8 @@ class Radio(private val m: Model) : BroadcastReceiver() {
             wifi.requestGroupInfo(ch) { group ->
                 if (group == null) return@requestGroupInfo
                 if (group.clientList.isNotEmpty() && queue.isNotEmpty()) invite()
-                if (job?.isActive == true) return@requestGroupInfo
+                if (job?.isActive == true || m.links.isNotEmpty() || (!m.sending && !m.listening))
+                    return@requestGroupInfo
                 job =
                     m.io.launch {
                         try {
@@ -201,7 +198,10 @@ class Radio(private val m: Model) : BroadcastReceiver() {
                             rendezvous(local, owner)
                         } catch (e: Exception) {
                             if (e is TimeoutCancellationException || isActive) {
-                                m.status = "Связь прервалась · повторите подключение"
+                                m.status =
+                                    if (m.links.isNotEmpty() && m.chosen.size == 2)
+                                        "Второе подключение недоступно"
+                                    else "Связь прервалась · повторите подключение"
                                 if (m.links.none { !it.ended })
                                     withContext(Dispatchers.Main) { stop() }
                             }
@@ -215,15 +215,18 @@ class Radio(private val m: Model) : BroadcastReceiver() {
         val address = local.address
         val host = address.hostAddress!!
         val receiving = m.listening
-        val id = m.qr.split("|")[1]
-        val card =
-            if (receiving) "R1|$id|" + Link(m, "").identity() + "|" + clean(m.me).replace("|", "")
-            else (if (m.bench) "B1|" else "S1|") + clean(m.me).replace("|", "")
+        val deviceName = clean(m.me).replace("|", "")
+        val certificate = if (receiving) Link(m, "").identity() else ""
+        fun card(): String {
+            if (!receiving) return (if (m.bench) "B1|" else "S1|") + deviceName
+            val id = m.qr.split("|")[1]
+            return "R1|$id|$certificate|$deviceName"
+        }
         val seen = mutableSetOf<String>()
         DatagramSocket(49170, address).use { socket ->
             socket.soTimeout = 800
             fun tell(addr: InetAddress) {
-                val b = card.toByteArray()
+                val b = card().toByteArray()
                 socket.send(DatagramPacket(b, b.size, addr, 49170))
             }
             val mask = -1 shl (32 - local.networkPrefixLength)
@@ -350,7 +353,9 @@ class Radio(private val m: Model) : BroadcastReceiver() {
                 link.ended = true
                 if (
                     m.links.all { it.ended } &&
-                        (m.listening || m.links.count { it.batch.isNotEmpty() } >= m.chosen.size)
+                        (job?.isActive != true ||
+                            m.listening ||
+                            m.links.count { it.batch.isNotEmpty() } >= m.chosen.size)
                 )
                     withContext(Dispatchers.Main) { stop() }
             }
@@ -360,6 +365,8 @@ class Radio(private val m: Model) : BroadcastReceiver() {
     fun stop() {
         m.listening = false
         m.sending = false
+        m.scanned = ""
+        queue.clear()
         job?.cancel()
         m.service(false)
         wifi?.clearLocalServices(ch, null)

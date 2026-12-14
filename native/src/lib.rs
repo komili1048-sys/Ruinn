@@ -473,10 +473,16 @@ pub extern "system" fn Java_app_ruinn_android_Link_run(
                     #[allow(unreachable_code)]
                     Ok::<(), anyhow::Error>(())
                 };
-                tokio::select! {r=transfer=>r?,r=watch=>r?}
-                c.close(0u32.into(), b"");
-                ep.wait_idle().await;
-                Ok(())
+                // Keep the endpoint alive to transmit CONNECTION_CLOSE on cancellation too.
+                let result = tokio::select! {r=transfer=>r,r=watch=>r};
+                if result.is_err() {
+                    c.close(1u32.into(), b"interrupted");
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ep.wait_idle()).await;
+                } else {
+                    c.close(0u32.into(), b"");
+                    ep.wait_idle().await;
+                }
+                result
             })
     }));
     if matches!(result, Ok(Ok(()))) {
